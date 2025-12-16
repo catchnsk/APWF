@@ -1,0 +1,252 @@
+Low-level / internal design (data models, flows, algorithms)
+
+. Low-Level Design Details
+
+Let’s go deeper so this looks “patent-grade” technical.
+
+3.1 Core Data Models
+
+EventEnvelope
+
+event_id           (UUID)
+event_type         (string)
+producer_service   (string)
+occurred_at        (timestamp)
+payload            (JSON/Binary)
+schema_id          (string)  // link to schema registry
+schema_version     (int)
+tenant_id          (string)
+partition_key      (string)  // for ordering guarantees
+
+
+Subscription
+
+subscription_id      (UUID)
+tenant_id            (string)
+endpoint_url         (string)
+auth_mode            (enum: HMAC, JWT, MTLS, none)
+auth_config          (JSON)  // key id, shared secret, etc.
+filter_expression    (string/JSON) // DSL: event_type == 'order.created' AND amount > 100
+transform_config     (JSON)  // mapping script or template
+policy_config        (JSON)  // see next
+status               (enum: active, paused, disabled)
+created_at, updated_at
+
+
+PolicyConfig (embedded in Subscription)
+
+Example JSON:
+
+{
+  "delivery_guarantee": "at-least-once",
+  "ordering": {
+    "enabled": true,
+    "key": "partition_key"
+  },
+  "retry": {
+    "strategy": "exponential_backoff_with_jitter",
+    "max_retries": 10,
+    "base_delay_ms": 1000,
+    "max_delay_ms": 3600000,
+    "retry_on_status_codes": [500, 502, 503, 504],
+    "retry_on_timeouts": true
+  },
+  "rate_limit": {
+    "max_requests_per_minute": 600,
+    "burst": 50
+  },
+  "concurrency": {
+    "max_in_flight": 20
+  },
+  "time_windows": [
+    {
+      "days": ["MON", "TUE", "WED", "THU", "FRI"],
+      "start": "08:00",
+      "end": "22:00",
+      "timezone": "UTC"
+    }
+  ]
+}
+
+
+
+DeliveryTask
+delivery_id         (UUID)
+event_id            (UUID)
+subscription_id     (UUID)
+tenant_id           (string)
+current_attempt     (int)
+max_attempts        (int)
+status              (enum: pending, in_progress, succeeded, failed, dead_letter, parked)
+next_attempt_at     (timestamp)
+last_error_code     (int)
+last_error_message  (string)
+created_at, updated_at
+
+
+
+3.2 Event Flow / State Machine
+
+Step 1 – Event Ingestion
+
+1 Producer service publishes domain event to Kafka or internal bus.
+2 Event Ingestor:
+    Wraps it into EventEnvelope.
+    Persists into Outbox.
+    Acknowledge producer only when persisted (for durability).
+
+Step 2 – Subscription Matching
+3. A Matcher process:
+    Reads new EventEnvelopes.
+    Queries active Subscriptions for that tenant.
+    Evaluates filter_expression (using DSL or expression engine).
+    For each matched subscription:
+        Creates a DeliveryTask with status = pending.
+
+Step 3 – Policy Compilation (Key Innovation)
+
+A Policy Compiler turns policy_config into a per-subscription state machine:
+
+Example states:
+
+    NEW → SCHEDULED → IN_PROGRESS → SUCCEEDED
+    On failure: IN_PROGRESS → RETRY_WAIT → SCHEDULED → ...
+    On exceeding max_attempts: → DEAD_LETTER
+
+The rules:
+
+    When to move from SCHEDULED to IN_PROGRESS.
+    When/if to retry.
+    How to set next_attempt_at.
+    How many parallel tasks IN_PROGRESS can be for that subscription.
+
+This can be precompiled to speed runtime decision-making.
+
+Step 4 – Central Scheduler
+
+The Scheduler runs in a loop:
+
+    Pulls pending or SCHEDULED DeliveryTasks whose next_attempt_at <= now.
+    Checks:
+        Tenant/endpoint rate-limits.
+        Max concurrency for that subscription.
+        Global system load.
+
+    Selects a batch of tasks and assigns them to Delivery Workers.
+
+    Optionally, it uses a priority queue:
+        Premium tenants.
+        Higher SLA policies.
+        Lower latency thresholds.
+
+Step 5 – Delivery Workers
+
+A Delivery Worker:
+
+    Loads EventEnvelope, Subscription, PolicyConfig.
+    Uses Schema Registry and Transform Engine:
+
+    EventEnvelope.payload + schema + transform_config → outbound JSON body
+
+
+    Signs request (HMAC / JWT), adds headers:
+        X-Signature
+        X-Delivery-ID
+        X-Event-ID
+
+    Performs HTTPS call with:
+        mTLS if configured.
+        Per-request timeout.
+
+    Handles responses:
+
+        On success (2xx): mark DeliveryTask as SUCCEEDED.
+        On known non-retryable (e.g. 400, 401, 403): mark as FAILED final or PARKED.
+        On retryable (5xx, timeouts): compute next attempt & update DeliveryTask.
+
+Step 6 – Retry Logic (Exponential with Jitter)
+
+For attempt n:
+
+    delay_ms = min(base_delay_ms * 2^(n-1), max_delay_ms)
+    jitter = random(0, delay_ms * 0.2)
+    next_attempt_at = now + delay_ms + jitter
+
+
+This avoids “thundering herds” when a subscriber endpoint comes back up.
+
+Step 7 – Dead Letter & Replay
+
+When a task exceeds max_attempts:
+    Move DeliveryTask to DEAD_LETTER.
+    Store reference in DeadLetterQueue:
+
+        dead_letter_id
+        delivery_id
+        event_id
+        subscription_id
+        failure_reason
+        last_status_code
+        last_error_message
+
+
+Replay Service allows:
+
+    Replay by:
+        dead_letter_id
+        time rang
+        tenant
+        subscription
+
+    On replay, it may:
+        Use original schema version (for forensic replay).
+        Or upgrade payload using a transform rule (for forward compatibility).
+
+3.3 Security Model
+
+    Supported modes:
+
+        Shared-secret HMAC (e.g. X-Signature: HMAC-SHA256(payload, secret)).
+        JWT with per-tenant issuer & key rotation.
+        mTLS with client certificates.
+
+    Key management:
+
+        Secrets stored in KMS / Vault.
+        Key IDs referenced in auth_config.
+
+3.4 Multi-Tenant Isolation
+
+    All tasks keyed by tenant_id.
+    Scheduler enforces:
+        Per-tenant rate limits: no tenant can starve others.
+        Per-tenant concurrency caps.
+
+    Metrics are tagged:
+        tenant_id, subscription_id, event_type.
+
+3.5 Observability
+
+For every DeliveryTask:
+
+    Logs:
+
+        Attempt timestamp.
+        HTTP method, URL, status code.
+        Latency.
+        Error messages (sanitized).
+
+    Metrics:
+        Success rate per tenant/subscription.
+        Average latency.
+        Number of retries.
+        DLQ counts.
+
+UI Dashboard:
+
+    Timeline showing success/failure.
+    Drill down into single delivery.
+    Buttons:
+        “Replay this delivery.”
+        “Pause this endpoint.”
+        “Change policy.”
